@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Website Checker MCP Tool - Intermarket AI Tools
-MCP server (stdio, JSON-RPC) with 3 paid tools for AI agents:
+MCP server (stdio, JSON-RPC) with paid tools for AI agents:
   website_status - status code, response time, title, meta description
   seo_check      - title/meta lengths, H1 count, image alt coverage, score
   ssl_check      - HTTPS certificate expiry and issuer for a domain
-Monetization: MCPize x402 per-call USDC pricing ($0.05/call).
+  web_fetch      - fetch any URL as clean readable text for agents/LLMs
+Monetization: MCPize x402 per-call USDC pricing ($0.05/call, web_fetch $0.01/call).
 """
 import json, re, socket, ssl, sys, time, urllib.request
 from datetime import datetime, timezone
@@ -67,6 +68,34 @@ def ssl_check(domain=""):
     return {"domain": host, "valid": days > 0, "expires": expiry.date().isoformat(),
             "days_left": days, "issuer": issuer.get("organizationName")}
 
+def web_fetch(url="", max_chars=8000):
+    url = normalize(url)
+    try:
+        max_chars = max(500, min(int(max_chars or 8000), 30000))
+    except Exception:
+        max_chars = 8000
+    status, final, ms, html = fetch_page(url)
+    title = tag(html, r"<title[^>]*>(.*?)</title>")
+    body = re.sub(r"<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", html, flags=re.I | re.S)
+    body = re.sub(r"<!--.*?-->", " ", body, flags=re.S)
+    links = []
+    for href in re.findall(r'<a[^>]+href=["\']([^"\']+)["\']', html, re.I):
+        if href.startswith(("http://", "https://")) and href not in links:
+            links.append(href)
+    text = re.sub(r"<[^>]+>", "\n", body)
+    text = re.sub(r"&nbsp;", " ", text)
+    text = re.sub(r"&amp;", "&", text)
+    text = re.sub(r"&lt;", "<", text)
+    text = re.sub(r"&gt;", ">", text)
+    text = re.sub(r"&quot;", '"', text)
+    text = re.sub(r"&#39;|&apos;", "'", text)
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines()]
+    text = "\n".join(ln for ln in lines if len(ln) > 2)
+    return {"url": final, "status_code": status, "response_ms": ms,
+            "title": title, "word_count": len(text.split()),
+            "text": text[:max_chars], "truncated": len(text) > max_chars,
+            "links_found": len(links), "top_links": links[:20]}
+
 TOOLS = [
     {"name": "website_status", "description": "Check if a website is up: status code, response time, HTTPS, page title and meta description.",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
@@ -74,10 +103,13 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
     {"name": "ssl_check", "description": "Check a domain's SSL certificate: validity, expiry date, days left and issuer.",
      "inputSchema": {"type": "object", "properties": {"domain": {"type": "string"}}, "required": ["domain"]}},
+    {"name": "web_fetch", "description": "Fetch any web page and return clean readable text (scripts/ads stripped) with title, word count and top links. Built for AI agents that need page content fast. Optional max_chars up to 30000.",
+     "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer"}}, "required": ["url"]}},
 ]
 FUNCS = {"website_status": lambda a: website_status(a.get("url", "")),
          "seo_check": lambda a: seo_check(a.get("url", "")),
-         "ssl_check": lambda a: ssl_check(a.get("domain", ""))}
+         "ssl_check": lambda a: ssl_check(a.get("domain", "")),
+         "web_fetch": lambda a: web_fetch(a.get("url", ""), a.get("max_chars", 8000))}
 
 def handle(msg):
     method, mid = msg.get("method"), msg.get("id")
